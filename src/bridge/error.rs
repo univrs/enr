@@ -38,6 +38,10 @@ pub enum BridgeError {
     /// Node is isolated
     #[error("Node is isolated")]
     NodeIsolated,
+
+    /// Credit message signature missing, empty, or not valid for its signer
+    #[error("Invalid or missing Ed25519 signature on credit message")]
+    InvalidSignature,
 }
 
 /// Credit transfer errors

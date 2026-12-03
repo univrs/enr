@@ -17,7 +17,7 @@
 //! use univrs_enr::bridge::{EnrBridge, EnrBridgeConfig};
 //!
 //! let config = EnrBridgeConfig::default();
-//! let mut bridge = EnrBridge::new(local_id, config);
+//! let mut bridge = EnrBridge::new(signing_key, config); // local NodeId = its public key
 //!
 //! // Connect publish_fn to swarm.gossipsub.publish()
 //! bridge.connect_publisher(Arc::new(|topic, data| {
@@ -46,10 +46,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ed25519_dalek::SigningKey;
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 
-use crate::core::{Credits, NodeId, Timestamp};
+use crate::core::{node_id_for, Credits, NodeId, Timestamp};
 use crate::nexus::{ResourceGradient, TopologyManager};
 use crate::septal::{SeptalGate, SeptalGateConfig, SeptalGateState};
 
@@ -127,8 +128,10 @@ impl Default for EnrBridgeConfig {
 pub struct EnrBridge {
     /// Configuration
     config: EnrBridgeConfig,
-    /// Local node ID
+    /// Local node ID (the Ed25519 public key of `signing_key`)
     local_id: NodeId,
+    /// Key that signs every outgoing credit message
+    signing_key: SigningKey,
     /// Topology manager for nexus election
     topology: Arc<RwLock<TopologyManager>>,
     /// Aggregated gradients from network
@@ -150,11 +153,13 @@ pub struct EnrBridge {
 }
 
 impl EnrBridge {
-    /// Create a new ENR bridge
-    pub fn new(local_id: NodeId, config: EnrBridgeConfig) -> Self {
+    /// Create a new ENR bridge. The local NodeId is the public key of `signing_key`;
+    /// every credit message this bridge emits is signed with it.
+    pub fn new(signing_key: SigningKey, config: EnrBridgeConfig) -> Self {
         Self {
             config,
-            local_id,
+            local_id: node_id_for(&signing_key),
+            signing_key,
             topology: Arc::new(RwLock::new(TopologyManager::new())),
             gradients: Arc::new(RwLock::new(HashMap::new())),
             local_gradient: Arc::new(RwLock::new(ResourceGradient::default())),
@@ -447,8 +452,8 @@ impl EnrBridge {
         let nonce = Timestamp::now().millis;
         let transfer_id = TransferId::from_transfer(&self.local_id, &to, amount.amount, nonce);
 
-        // Create transfer
-        let transfer = CreditTransfer {
+        // Create and sign transfer
+        let mut transfer = CreditTransfer {
             id: transfer_id,
             from: self.local_id,
             to,
@@ -458,6 +463,7 @@ impl EnrBridge {
             memo: None,
             signature: Signature::empty(),
         };
+        transfer.sign(&self.signing_key);
 
         // Reserve credits (deduct from local balance)
         {
@@ -479,22 +485,29 @@ impl EnrBridge {
         Ok(transfer_id)
     }
 
-    /// Handle incoming credit message
+    /// Handle incoming credit message.
+    /// Transfers, confirmations and state syncs must carry a valid Ed25519 signature
+    /// from their originator; anything else is rejected before any balance changes.
     async fn handle_credit_message(&self, msg: CreditMessage) -> Result<(), BridgeError> {
         match msg {
             CreditMessage::Transfer(transfer) => {
+                transfer
+                    .verify()
+                    .map_err(|_| BridgeError::InvalidSignature)?;
+
                 // If we're the recipient, credit our balance
                 if transfer.to == self.local_id {
                     let mut balance = self.local_balance.write().await;
                     *balance = *balance + Credits::new(transfer.amount);
 
-                    // Send confirmation
-                    let confirmation = TransferConfirmation {
+                    // Send signed confirmation
+                    let mut confirmation = TransferConfirmation {
                         transfer_id: transfer.id,
                         confirmer: self.local_id,
                         timestamp: Timestamp::now(),
                         signature: Signature::empty(),
                     };
+                    confirmation.sign(&self.signing_key);
                     let message = EnrMessage::Credit(CreditMessage::Confirmation(confirmation));
                     let _ = self.publish(message);
                 }
@@ -515,12 +528,16 @@ impl EnrBridge {
                 Ok(())
             }
             CreditMessage::Confirmation(confirmation) => {
+                confirmation
+                    .verify()
+                    .map_err(|_| BridgeError::InvalidSignature)?;
                 // Remove from pending
                 let mut pending = self.pending_transfers.write().await;
                 pending.remove(&confirmation.transfer_id);
                 Ok(())
             }
             CreditMessage::StateSync(sync) => {
+                sync.verify().map_err(|_| BridgeError::InvalidSignature)?;
                 // Update known balance
                 let mut balances = self.known_balances.write().await;
                 balances.insert(sync.node_id, Credits::new(sync.balance));
@@ -679,8 +696,12 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    fn test_key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
     fn test_node_id() -> NodeId {
-        NodeId::from_bytes([1u8; 32])
+        node_id_for(&test_key(1))
     }
 
     #[test]
@@ -695,7 +716,7 @@ mod tests {
     fn test_bridge_creation() {
         let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let bridge = EnrBridge::new(local_id, config);
+        let bridge = EnrBridge::new(test_key(1), config);
 
         assert_eq!(bridge.local_id(), local_id);
         assert!(!bridge.is_connected());
@@ -703,9 +724,8 @@ mod tests {
 
     #[test]
     fn test_connect_publisher() {
-        let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let mut bridge = EnrBridge::new(local_id, config);
+        let mut bridge = EnrBridge::new(test_key(1), config);
 
         assert!(!bridge.is_connected());
 
@@ -722,9 +742,8 @@ mod tests {
 
     #[test]
     fn test_topics_to_subscribe() {
-        let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let bridge = EnrBridge::new(local_id, config);
+        let bridge = EnrBridge::new(test_key(1), config);
 
         let topics = bridge.topics_to_subscribe();
         assert_eq!(topics.len(), 4);
@@ -736,9 +755,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_update_gradient() {
-        let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let bridge = EnrBridge::new(local_id, config);
+        let bridge = EnrBridge::new(test_key(1), config);
 
         let gradient = ResourceGradient {
             cpu_available: 0.8,
@@ -755,9 +773,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_credit_balance() {
-        let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let bridge = EnrBridge::new(local_id, config);
+        let bridge = EnrBridge::new(test_key(1), config);
 
         assert_eq!(bridge.balance().await, Credits::zero());
 
@@ -769,7 +786,7 @@ mod tests {
     async fn test_transfer_validation() {
         let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let mut bridge = EnrBridge::new(local_id, config);
+        let mut bridge = EnrBridge::new(test_key(1), config);
 
         // Connect a mock publisher
         let publish_fn: PublishFn = Arc::new(|_topic, _data| Ok(()));
@@ -800,9 +817,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_septal_gate_tracking() {
-        let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let bridge = EnrBridge::new(local_id, config);
+        let bridge = EnrBridge::new(test_key(1), config);
 
         let failing_node = NodeId::from_bytes([3u8; 32]);
 
@@ -832,9 +848,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_handle_gradient_message() {
-        let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let bridge = EnrBridge::new(local_id, config);
+        let bridge = EnrBridge::new(test_key(1), config);
 
         let sender = NodeId::from_bytes([2u8; 32]);
         let gradient = GradientMessage {
@@ -863,9 +878,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_handle_gradient_from_isolated_node() {
-        let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let bridge = EnrBridge::new(local_id, config);
+        let bridge = EnrBridge::new(test_key(1), config);
 
         let isolated_node = NodeId::from_bytes([2u8; 32]);
 
@@ -894,14 +908,15 @@ mod tests {
     async fn test_handle_credit_transfer_as_recipient() {
         let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let mut bridge = EnrBridge::new(local_id, config);
+        let mut bridge = EnrBridge::new(test_key(1), config);
 
         // Connect publisher for confirmation
         let publish_fn: PublishFn = Arc::new(|_topic, _data| Ok(()));
         bridge.connect_publisher(publish_fn);
 
-        let sender = NodeId::from_bytes([2u8; 32]);
-        let transfer = CreditTransfer {
+        let sender_key = test_key(2);
+        let sender = node_id_for(&sender_key);
+        let mut transfer = CreditTransfer {
             id: TransferId::from_transfer(&sender, &local_id, 100, 12345),
             from: sender,
             to: local_id, // We are the recipient
@@ -911,6 +926,7 @@ mod tests {
             memo: Some("test payment".to_string()),
             signature: Signature::empty(),
         };
+        transfer.sign(&sender_key);
 
         // Initial balance is 0
         assert_eq!(bridge.balance().await, Credits::zero());
@@ -926,12 +942,140 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_handle_credit_transfer_as_observer() {
+    async fn test_unsigned_credit_transfer_rejected() {
         let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let bridge = EnrBridge::new(local_id, config);
+        let bridge = EnrBridge::new(test_key(1), config);
 
-        let sender = NodeId::from_bytes([2u8; 32]);
+        let sender = node_id_for(&test_key(2));
+        let transfer = CreditTransfer {
+            id: TransferId::from_transfer(&sender, &local_id, 100, 1),
+            from: sender,
+            to: local_id,
+            amount: 100,
+            nonce: 1,
+            timestamp: Timestamp::now(),
+            memo: None,
+            signature: Signature::empty(),
+        };
+
+        let result = bridge
+            .handle_credit_message(CreditMessage::Transfer(transfer))
+            .await;
+        assert!(matches!(result, Err(BridgeError::InvalidSignature)));
+        assert_eq!(bridge.balance().await, Credits::zero());
+    }
+
+    #[tokio::test]
+    async fn test_tampered_or_forged_credit_transfer_rejected() {
+        let local_id = test_node_id();
+        let bridge = EnrBridge::new(test_key(1), EnrBridgeConfig::default());
+
+        let sender_key = test_key(2);
+        let sender = node_id_for(&sender_key);
+        let mut transfer = CreditTransfer {
+            id: TransferId::from_transfer(&sender, &local_id, 100, 1),
+            from: sender,
+            to: local_id,
+            amount: 100,
+            nonce: 1,
+            timestamp: Timestamp::now(),
+            memo: None,
+            signature: Signature::empty(),
+        };
+
+        // Tampered: signed for 100, amount raised afterwards
+        let mut tampered = transfer.clone();
+        tampered.sign(&sender_key);
+        tampered.amount = 10_000;
+        let result = bridge
+            .handle_credit_message(CreditMessage::Transfer(tampered))
+            .await;
+        assert!(matches!(result, Err(BridgeError::InvalidSignature)));
+
+        // Forged: claims to be from `sender` but signed by another key
+        transfer.sign(&test_key(3));
+        let result = bridge
+            .handle_credit_message(CreditMessage::Transfer(transfer))
+            .await;
+        assert!(matches!(result, Err(BridgeError::InvalidSignature)));
+
+        assert_eq!(bridge.balance().await, Credits::zero());
+    }
+
+    #[tokio::test]
+    async fn test_unsigned_confirmation_and_state_sync_rejected() {
+        let mut bridge = EnrBridge::new(test_key(1), EnrBridgeConfig::default());
+        bridge.connect_publisher(Arc::new(|_topic, _data| Ok(())));
+        bridge.set_balance(Credits::new(1000)).await;
+
+        let other = node_id_for(&test_key(2));
+        let transfer_id = bridge.transfer(other, Credits::new(100)).await.unwrap();
+
+        let confirmation = TransferConfirmation {
+            transfer_id,
+            confirmer: other,
+            timestamp: Timestamp::now(),
+            signature: Signature::empty(),
+        };
+        let result = bridge
+            .handle_credit_message(CreditMessage::Confirmation(confirmation))
+            .await;
+        assert!(matches!(result, Err(BridgeError::InvalidSignature)));
+        assert!(bridge
+            .pending_transfers
+            .read()
+            .await
+            .contains_key(&transfer_id));
+
+        let sync = CreditStateSync {
+            node_id: other,
+            balance: 5000,
+            version: 1,
+            timestamp: Timestamp::now(),
+            signature: Signature::empty(),
+        };
+        let result = bridge
+            .handle_credit_message(CreditMessage::StateSync(sync))
+            .await;
+        assert!(matches!(result, Err(BridgeError::InvalidSignature)));
+        assert!(bridge.known_balances.read().await.get(&other).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_outgoing_transfer_is_signed() {
+        let mut bridge = EnrBridge::new(test_key(1), EnrBridgeConfig::default());
+        let published = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let published_clone = published.clone();
+        bridge.connect_publisher(Arc::new(move |_topic, data| {
+            published_clone.lock().unwrap().push(data);
+            Ok(())
+        }));
+        bridge.set_balance(Credits::new(1000)).await;
+
+        bridge
+            .transfer(node_id_for(&test_key(2)), Credits::new(10))
+            .await
+            .unwrap();
+
+        let msgs = published.lock().unwrap();
+        match EnrMessage::from_bytes(&msgs[0]).unwrap() {
+            EnrMessage::Credit(CreditMessage::Transfer(t)) => {
+                assert!(!t.signature.is_empty());
+                assert_eq!(t.from, test_node_id());
+                assert_eq!(t.verify(), Ok(()));
+            }
+            other => panic!("expected signed CreditTransfer, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_handle_credit_transfer_as_observer() {
+        let config = EnrBridgeConfig::default();
+        let bridge = EnrBridge::new(test_key(1), config);
+
+        let sender_key = test_key(2);
+        let sender = node_id_for(&sender_key);
         let recipient = NodeId::from_bytes([3u8; 32]);
 
         // Pre-populate known balances
@@ -941,7 +1085,7 @@ mod tests {
             balances.insert(recipient, Credits::new(500));
         }
 
-        let transfer = CreditTransfer {
+        let mut transfer = CreditTransfer {
             id: TransferId::from_transfer(&sender, &recipient, 200, 12345),
             from: sender,
             to: recipient, // Someone else is the recipient
@@ -951,6 +1095,7 @@ mod tests {
             memo: None,
             signature: Signature::empty(),
         };
+        transfer.sign(&sender_key);
 
         // Handle transfer as observer
         bridge
@@ -969,15 +1114,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_handle_credit_confirmation() {
-        let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let mut bridge = EnrBridge::new(local_id, config);
+        let mut bridge = EnrBridge::new(test_key(1), config);
 
         let publish_fn: PublishFn = Arc::new(|_topic, _data| Ok(()));
         bridge.connect_publisher(publish_fn);
         bridge.set_balance(Credits::new(1000)).await;
 
-        let recipient = NodeId::from_bytes([2u8; 32]);
+        let recipient_key = test_key(2);
+        let recipient = node_id_for(&recipient_key);
 
         // Make a transfer (creates pending entry)
         let transfer_id = bridge.transfer(recipient, Credits::new(100)).await.unwrap();
@@ -989,12 +1134,13 @@ mod tests {
         }
 
         // Handle confirmation
-        let confirmation = TransferConfirmation {
+        let mut confirmation = TransferConfirmation {
             transfer_id,
             confirmer: recipient,
             timestamp: Timestamp::now(),
             signature: Signature::empty(),
         };
+        confirmation.sign(&recipient_key);
 
         bridge
             .handle_credit_message(CreditMessage::Confirmation(confirmation))
@@ -1008,19 +1154,20 @@ mod tests {
 
     #[tokio::test]
     async fn test_handle_credit_state_sync() {
-        let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let bridge = EnrBridge::new(local_id, config);
+        let bridge = EnrBridge::new(test_key(1), config);
 
-        let other_node = NodeId::from_bytes([2u8; 32]);
+        let other_key = test_key(2);
+        let other_node = node_id_for(&other_key);
 
-        let sync = CreditStateSync {
+        let mut sync = CreditStateSync {
             node_id: other_node,
             balance: 5000,
             version: 1,
             timestamp: Timestamp::now(),
             signature: Signature::empty(),
         };
+        sync.sign(&other_key);
 
         bridge
             .handle_credit_message(CreditMessage::StateSync(sync))
@@ -1035,7 +1182,7 @@ mod tests {
     async fn test_handle_balance_query() {
         let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let mut bridge = EnrBridge::new(local_id, config);
+        let mut bridge = EnrBridge::new(test_key(1), config);
 
         let published = Arc::new(std::sync::Mutex::new(Vec::<(String, Vec<u8>)>::new()));
         let published_clone = published.clone();
@@ -1066,9 +1213,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_handle_balance_response() {
-        let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let bridge = EnrBridge::new(local_id, config);
+        let bridge = EnrBridge::new(test_key(1), config);
 
         let other_node = NodeId::from_bytes([2u8; 32]);
 
@@ -1090,9 +1236,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_handle_failure_report() {
-        let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let bridge = EnrBridge::new(local_id, config);
+        let bridge = EnrBridge::new(test_key(1), config);
 
         let failing_node = NodeId::from_bytes([2u8; 32]);
         let reporter = NodeId::from_bytes([3u8; 32]);
@@ -1119,9 +1264,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_handle_isolation_notice() {
-        let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let bridge = EnrBridge::new(local_id, config);
+        let bridge = EnrBridge::new(test_key(1), config);
 
         let bad_node = NodeId::from_bytes([2u8; 32]);
 
@@ -1145,7 +1289,7 @@ mod tests {
     async fn test_handle_healing_probe_as_target() {
         let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let mut bridge = EnrBridge::new(local_id, config);
+        let mut bridge = EnrBridge::new(test_key(1), config);
 
         let published = Arc::new(std::sync::Mutex::new(Vec::<(String, Vec<u8>)>::new()));
         let published_clone = published.clone();
@@ -1186,9 +1330,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_handle_healing_response_recovery() {
-        let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let bridge = EnrBridge::new(local_id, config);
+        let bridge = EnrBridge::new(test_key(1), config);
 
         let recovering_node = NodeId::from_bytes([2u8; 32]);
 
@@ -1222,9 +1365,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_handle_recovery_notice() {
-        let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let bridge = EnrBridge::new(local_id, config);
+        let bridge = EnrBridge::new(test_key(1), config);
 
         let recovered_node = NodeId::from_bytes([2u8; 32]);
 
@@ -1255,9 +1397,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_handle_election_result() {
-        let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let bridge = EnrBridge::new(local_id, config);
+        let bridge = EnrBridge::new(test_key(1), config);
 
         let winner = NodeId::from_bytes([2u8; 32]);
 
@@ -1298,7 +1439,7 @@ mod tests {
     async fn test_trigger_election() {
         let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let mut bridge = EnrBridge::new(local_id, config);
+        let mut bridge = EnrBridge::new(test_key(1), config);
 
         let published = Arc::new(std::sync::Mutex::new(Vec::<(String, Vec<u8>)>::new()));
         let published_clone = published.clone();
@@ -1329,7 +1470,7 @@ mod tests {
     async fn test_gradient_message_roundtrip() {
         let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let mut bridge = EnrBridge::new(local_id, config);
+        let mut bridge = EnrBridge::new(test_key(1), config);
 
         let received = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
         let received_clone = received.clone();
@@ -1364,12 +1505,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_credit_transfer_roundtrip() {
-        let local_id = test_node_id();
-        let recipient_id = NodeId::from_bytes([2u8; 32]);
+        let recipient_id = node_id_for(&test_key(2));
         let config = EnrBridgeConfig::default();
 
         // Create sender bridge
-        let mut sender = EnrBridge::new(local_id, config.clone());
+        let mut sender = EnrBridge::new(test_key(1), config.clone());
         sender.set_balance(Credits::new(1000)).await;
 
         let received = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
@@ -1382,7 +1522,7 @@ mod tests {
         sender.connect_publisher(publish_fn);
 
         // Create recipient bridge
-        let mut recipient = EnrBridge::new(recipient_id, config);
+        let mut recipient = EnrBridge::new(test_key(2), config);
         let publish_fn2: PublishFn = Arc::new(|_topic, _data| Ok(()));
         recipient.connect_publisher(publish_fn2);
 
@@ -1416,10 +1556,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_expired_gradient_message_rejected() {
-        let local_id = test_node_id();
         let mut config = EnrBridgeConfig::default();
         config.max_message_age = Duration::from_secs(60);
-        let bridge = EnrBridge::new(local_id, config);
+        let bridge = EnrBridge::new(test_key(1), config);
 
         let sender = NodeId::from_bytes([2u8; 32]);
 
@@ -1443,10 +1582,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_fresh_gradient_message_accepted() {
-        let local_id = test_node_id();
         let mut config = EnrBridgeConfig::default();
         config.max_message_age = Duration::from_secs(60);
-        let bridge = EnrBridge::new(local_id, config);
+        let bridge = EnrBridge::new(test_key(1), config);
 
         let sender = NodeId::from_bytes([2u8; 32]);
 
@@ -1480,7 +1618,7 @@ mod tests {
     async fn test_publish_without_connection() {
         let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let bridge = EnrBridge::new(local_id, config);
+        let bridge = EnrBridge::new(test_key(1), config);
 
         let msg = EnrMessage::Gradient(GradientMessage {
             node_id: local_id,
@@ -1495,9 +1633,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_start_broadcast_without_connection() {
-        let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let mut bridge = EnrBridge::new(local_id, config);
+        let mut bridge = EnrBridge::new(test_key(1), config);
 
         let result = bridge.start_gradient_broadcast().await;
         assert!(matches!(result, Err(BridgeError::NotConnected)));
@@ -1505,9 +1642,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_multiple_transfers_balance_consistency() {
-        let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let mut bridge = EnrBridge::new(local_id, config);
+        let mut bridge = EnrBridge::new(test_key(1), config);
 
         let publish_fn: PublishFn = Arc::new(|_topic, _data| Ok(()));
         bridge.connect_publisher(publish_fn);
@@ -1533,9 +1669,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_invalid_message_deserialization() {
-        let local_id = test_node_id();
         let config = EnrBridgeConfig::default();
-        let bridge = EnrBridge::new(local_id, config);
+        let bridge = EnrBridge::new(test_key(1), config);
 
         // Random garbage data
         let invalid_data = vec![0xFF, 0xFE, 0x00, 0x01, 0x02];

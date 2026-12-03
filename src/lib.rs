@@ -61,6 +61,7 @@ pub mod nexus;
 pub mod pricing;
 pub mod revival;
 pub mod septal;
+pub mod settlement;
 
 #[cfg(feature = "chaos-testing")]
 pub mod testing;
