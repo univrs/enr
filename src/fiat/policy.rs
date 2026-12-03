@@ -215,7 +215,9 @@ mod tests {
     #[test]
     fn permissive_by_default() {
         let gate = SpendPolicyGate::new(SpendPolicyConfig::default());
-        assert!(gate.evaluate(&req(1_000_000, "anything", "anyone"), now()).is_ok());
+        assert!(gate
+            .evaluate(&req(1_000_000, "anything", "anyone"), now())
+            .is_ok());
     }
 
     #[test]

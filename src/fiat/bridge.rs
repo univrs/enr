@@ -97,7 +97,13 @@ impl<R: SpendRail> StripeBridge<R> {
         &self.audit
     }
 
-    fn log(&mut self, reservation_id: Option<ReservationId>, amount: Credits, event: AuditEvent, at: Timestamp) {
+    fn log(
+        &mut self,
+        reservation_id: Option<ReservationId>,
+        amount: Credits,
+        event: AuditEvent,
+        at: Timestamp,
+    ) {
         self.audit.push(AuditEntry {
             reservation_id,
             amount,
@@ -118,22 +124,35 @@ impl<R: SpendRail> StripeBridge<R> {
     ) -> Result<ReservationId, SpendDenial> {
         // Gate 2 — policy (pure check, no state change).
         if let Err(denial) = self.policy.evaluate(&req, now) {
-            self.log(None, req.amount, AuditEvent::Denied {
-                gate: denial.gate,
-                reason: denial.reason.clone(),
-            }, now);
+            self.log(
+                None,
+                req.amount,
+                AuditEvent::Denied {
+                    gate: denial.gate,
+                    reason: denial.reason.clone(),
+                },
+                now,
+            );
             return Err(denial);
         }
 
         // Gate 1 — ledger escrow (Active → Reserved).
-        let id = self.ledger.reserve(req.amount, self.ttl, now).map_err(|e| {
-            let denial = ledger_denial(e);
-            self.log(None, req.amount, AuditEvent::Denied {
-                gate: denial.gate,
-                reason: denial.reason.clone(),
-            }, now);
-            denial
-        })?;
+        let id = self
+            .ledger
+            .reserve(req.amount, self.ttl, now)
+            .map_err(|e| {
+                let denial = ledger_denial(e);
+                self.log(
+                    None,
+                    req.amount,
+                    AuditEvent::Denied {
+                        gate: denial.gate,
+                        reason: denial.reason.clone(),
+                    },
+                    now,
+                );
+                denial
+            })?;
 
         self.log(Some(id), req.amount, AuditEvent::Reserved, now);
         self.pending.insert(id, req);
@@ -162,9 +181,14 @@ impl<R: SpendRail> StripeBridge<R> {
                 let _ = self.ledger.release(id);
                 self.pending.remove(&id);
                 let denial = SpendDenial::ledger("reservation expired");
-                self.log(Some(id), req.amount, AuditEvent::Released {
-                    reason: "expired".into(),
-                }, now);
+                self.log(
+                    Some(id),
+                    req.amount,
+                    AuditEvent::Released {
+                        reason: "expired".into(),
+                    },
+                    now,
+                );
                 return Err(denial);
             }
         }
@@ -180,9 +204,14 @@ impl<R: SpendRail> StripeBridge<R> {
                 })?;
                 self.policy.record_spend(amount, now);
                 self.pending.remove(&id);
-                self.log(Some(id), amount, AuditEvent::Committed {
-                    txn_id: txn_id.clone(),
-                }, now);
+                self.log(
+                    Some(id),
+                    amount,
+                    AuditEvent::Committed {
+                        txn_id: txn_id.clone(),
+                    },
+                    now,
+                );
                 Ok(SpendReceipt {
                     reservation_id: id,
                     amount,
@@ -192,9 +221,14 @@ impl<R: SpendRail> StripeBridge<R> {
             RailOutcome::Declined { reason } => {
                 let _ = self.ledger.release(id);
                 self.pending.remove(&id);
-                self.log(Some(id), req.amount, AuditEvent::Released {
-                    reason: reason.clone(),
-                }, now);
+                self.log(
+                    Some(id),
+                    req.amount,
+                    AuditEvent::Released {
+                        reason: reason.clone(),
+                    },
+                    now,
+                );
                 Err(SpendDenial::rail(reason))
             }
         }
@@ -211,7 +245,10 @@ impl<R: SpendRail> StripeBridge<R> {
 /// Map a ledger error to a typed Gate-1 denial.
 fn ledger_denial(e: EnrError) -> SpendDenial {
     match e {
-        EnrError::InsufficientCredits { required, available } => SpendDenial::ledger(format!(
+        EnrError::InsufficientCredits {
+            required,
+            available,
+        } => SpendDenial::ledger(format!(
             "insufficient credits: required {}, available {}",
             required, available
         )),
@@ -235,13 +272,17 @@ mod tests {
     impl MockRail {
         fn approve() -> Self {
             Self {
-                outcome: RailOutcome::Approved { txn_id: "txn_test_1".into() },
+                outcome: RailOutcome::Approved {
+                    txn_id: "txn_test_1".into(),
+                },
                 last_key: None,
             }
         }
         fn decline() -> Self {
             Self {
-                outcome: RailOutcome::Declined { reason: "out of envelope".into() },
+                outcome: RailOutcome::Declined {
+                    reason: "out of envelope".into(),
+                },
                 last_key: None,
             }
         }
@@ -258,7 +299,11 @@ mod tests {
         AccountId::node_account(NodeId::from_bytes([9u8; 32]))
     }
 
-    fn bridge_with(balance: u64, config: SpendPolicyConfig, rail: MockRail) -> StripeBridge<MockRail> {
+    fn bridge_with(
+        balance: u64,
+        config: SpendPolicyConfig,
+        rail: MockRail,
+    ) -> StripeBridge<MockRail> {
         let ledger = ReservationLedger::with_balance(account(), Credits::new(balance));
         let policy = SpendPolicyGate::new(config);
         StripeBridge::new(ledger, policy, rail, Duration::seconds(60))
@@ -298,7 +343,10 @@ mod tests {
         let id = b.reserve(req(100), now()).unwrap();
         b.execute(id, now()).unwrap();
         // Rail saw the reservation id as the key.
-        assert_eq!(b.rail.last_key.as_deref(), Some(format!("resv-{}", id.0).as_str()));
+        assert_eq!(
+            b.rail.last_key.as_deref(),
+            Some(format!("resv-{}", id.0).as_str())
+        );
     }
 
     #[test]
@@ -351,7 +399,10 @@ mod tests {
 
         b.refund(Credits::new(200), now());
         assert_eq!(b.balance(), Credits::new(1000)); // minted back
-        assert!(matches!(b.audit().last().unwrap().event, AuditEvent::Refunded));
+        assert!(matches!(
+            b.audit().last().unwrap().event,
+            AuditEvent::Refunded
+        ));
     }
 
     /// The demo's triple-denial beat, as a negative oracle: each gate refuses in

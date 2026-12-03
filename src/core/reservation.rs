@@ -103,9 +103,9 @@ impl ReservationLedger {
 
     /// Sum of all currently-held reservations.
     pub fn reserved_total(&self) -> Credits {
-        self.reservations
-            .values()
-            .fold(Credits::ZERO, |acc, e| acc.saturating_add(e.reservation.amount))
+        self.reservations.values().fold(Credits::ZERO, |acc, e| {
+            acc.saturating_add(e.reservation.amount)
+        })
     }
 
     /// Credits terminally committed.
@@ -167,7 +167,8 @@ impl ReservationLedger {
         let mut reservation = CreditReservation::new(id, self.account.clone(), amount, ttl);
         reservation.created_at = now;
         self.spendable = self.spendable.saturating_sub(amount);
-        self.reservations.insert(id, LedgerEntry { reservation, state });
+        self.reservations
+            .insert(id, LedgerEntry { reservation, state });
 
         Ok(id)
     }
@@ -432,7 +433,9 @@ mod tests {
     #[test]
     fn expired_reservation_cannot_commit_and_is_reclaimed() {
         let mut l = ledger(100);
-        let id = l.reserve(Credits::new(40), Duration::seconds(10), t0()).unwrap();
+        let id = l
+            .reserve(Credits::new(40), Duration::seconds(10), t0())
+            .unwrap();
 
         // Commit well after the ttl.
         let later = Timestamp::new(t0().millis + 20_000);
@@ -450,8 +453,12 @@ mod tests {
     #[test]
     fn release_expired_reclaims_stranded_reservations() {
         let mut l = ledger(100);
-        let a = l.reserve(Credits::new(30), Duration::seconds(10), t0()).unwrap();
-        let _b = l.reserve(Credits::new(20), Duration::hours(1), t0()).unwrap();
+        let a = l
+            .reserve(Credits::new(30), Duration::seconds(10), t0())
+            .unwrap();
+        let _b = l
+            .reserve(Credits::new(20), Duration::hours(1), t0())
+            .unwrap();
 
         let now = Timestamp::new(t0().millis + 20_000); // a expired, b still valid
 
