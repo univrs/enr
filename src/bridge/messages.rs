@@ -4,6 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use ed25519_dalek::SigningKey;
+
 use crate::core::{NodeId, Timestamp};
 use crate::nexus::ResourceGradient;
 use crate::septal::SeptalGateState;
@@ -15,44 +17,8 @@ use super::topics::EnrTopics;
 // Common Types
 // ============================================================================
 
-/// Cryptographic signature (placeholder - integrate with ed25519-dalek)
-/// Uses Vec<u8> for serde compatibility with large arrays
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Signature(pub Vec<u8>);
-
-impl Signature {
-    /// Create an empty signature (for unsigned messages)
-    pub fn empty() -> Self {
-        Self(vec![0u8; 64])
-    }
-
-    /// Create a signature from bytes
-    pub fn from_bytes(bytes: [u8; 64]) -> Self {
-        Self(bytes.to_vec())
-    }
-
-    /// Get signature bytes (returns None if wrong size)
-    pub fn as_bytes(&self) -> Option<[u8; 64]> {
-        if self.0.len() == 64 {
-            let mut arr = [0u8; 64];
-            arr.copy_from_slice(&self.0);
-            Some(arr)
-        } else {
-            None
-        }
-    }
-
-    /// Check if signature is empty
-    pub fn is_empty(&self) -> bool {
-        self.0.iter().all(|&b| b == 0)
-    }
-}
-
-impl Default for Signature {
-    fn default() -> Self {
-        Self::empty()
-    }
-}
+/// Ed25519 signature (real signing + verification lives in `core::signature`)
+pub use crate::core::{Signature, SignatureError};
 
 /// Transfer identifier
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -218,6 +184,81 @@ pub struct CreditStateSync {
     pub version: u64,
     pub timestamp: Timestamp,
     pub signature: Signature,
+}
+
+/// Domain-separated canonical bytes for a signed credit message.
+fn signing_bytes<T: Serialize>(domain: &'static str, body: &T) -> Vec<u8> {
+    // bincode over owned field tuples is deterministic; it cannot fail for these types.
+    bincode::serialize(&(domain, body)).expect("credit message fields serialize")
+}
+
+impl CreditTransfer {
+    /// Bytes covered by the signature (every field except the signature)
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        signing_bytes(
+            "univrs-enr/credit-transfer/v1",
+            &(
+                self.id,
+                self.from,
+                self.to,
+                self.amount,
+                self.nonce,
+                self.timestamp,
+                &self.memo,
+            ),
+        )
+    }
+
+    /// Sign as the sender. `key` must belong to `self.from`.
+    pub fn sign(&mut self, key: &SigningKey) {
+        self.signature = Signature::sign(key, &self.signing_bytes());
+    }
+
+    /// Verify the sender's signature
+    pub fn verify(&self) -> Result<(), SignatureError> {
+        self.signature.verify(&self.from, &self.signing_bytes())
+    }
+}
+
+impl TransferConfirmation {
+    /// Bytes covered by the signature
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        signing_bytes(
+            "univrs-enr/transfer-confirmation/v1",
+            &(self.transfer_id, self.confirmer, self.timestamp),
+        )
+    }
+
+    /// Sign as the confirmer
+    pub fn sign(&mut self, key: &SigningKey) {
+        self.signature = Signature::sign(key, &self.signing_bytes());
+    }
+
+    /// Verify the confirmer's signature
+    pub fn verify(&self) -> Result<(), SignatureError> {
+        self.signature
+            .verify(&self.confirmer, &self.signing_bytes())
+    }
+}
+
+impl CreditStateSync {
+    /// Bytes covered by the signature
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        signing_bytes(
+            "univrs-enr/credit-state-sync/v1",
+            &(self.node_id, self.balance, self.version, self.timestamp),
+        )
+    }
+
+    /// Sign as the node whose balance this is
+    pub fn sign(&mut self, key: &SigningKey) {
+        self.signature = Signature::sign(key, &self.signing_bytes());
+    }
+
+    /// Verify the node's signature
+    pub fn verify(&self) -> Result<(), SignatureError> {
+        self.signature.verify(&self.node_id, &self.signing_bytes())
+    }
 }
 
 /// Credit message variants
@@ -404,12 +445,82 @@ mod tests {
         assert_eq!(msg, decoded);
     }
 
+    fn signed_transfer(key: &SigningKey, to: NodeId, amount: u64) -> CreditTransfer {
+        let from = crate::core::node_id_for(key);
+        let mut transfer = CreditTransfer {
+            id: TransferId::from_transfer(&from, &to, amount, 1),
+            from,
+            to,
+            amount,
+            nonce: 1,
+            timestamp: Timestamp::now(),
+            memo: None,
+            signature: Signature::empty(),
+        };
+        transfer.sign(key);
+        transfer
+    }
+
+    #[test]
+    fn test_credit_transfer_sign_verify() {
+        let key = SigningKey::from_bytes(&[9u8; 32]);
+        let transfer = signed_transfer(&key, NodeId::from_bytes([2u8; 32]), 100);
+        assert!(!transfer.signature.is_empty());
+        assert_eq!(transfer.verify(), Ok(()));
+    }
+
+    #[test]
+    fn test_credit_transfer_unsigned_fails_verification() {
+        let key = SigningKey::from_bytes(&[9u8; 32]);
+        let mut transfer = signed_transfer(&key, NodeId::from_bytes([2u8; 32]), 100);
+        transfer.signature = Signature::empty();
+        assert_eq!(transfer.verify(), Err(SignatureError::Empty));
+    }
+
+    #[test]
+    fn test_credit_transfer_tampered_amount_fails_verification() {
+        let key = SigningKey::from_bytes(&[9u8; 32]);
+        let mut transfer = signed_transfer(&key, NodeId::from_bytes([2u8; 32]), 100);
+        transfer.amount = 1_000_000;
+        assert_eq!(transfer.verify(), Err(SignatureError::Mismatch));
+    }
+
+    #[test]
+    fn test_confirmation_and_state_sync_sign_verify() {
+        let key = SigningKey::from_bytes(&[9u8; 32]);
+        let me = crate::core::node_id_for(&key);
+
+        let mut confirmation = TransferConfirmation {
+            transfer_id: TransferId([1u8; 32]),
+            confirmer: me,
+            timestamp: Timestamp::now(),
+            signature: Signature::empty(),
+        };
+        assert_eq!(confirmation.verify(), Err(SignatureError::Empty));
+        confirmation.sign(&key);
+        assert_eq!(confirmation.verify(), Ok(()));
+
+        let mut sync = CreditStateSync {
+            node_id: me,
+            balance: 5,
+            version: 1,
+            timestamp: Timestamp::now(),
+            signature: Signature::empty(),
+        };
+        assert_eq!(sync.verify(), Err(SignatureError::Empty));
+        sync.sign(&key);
+        assert_eq!(sync.verify(), Ok(()));
+        sync.balance = 6;
+        assert_eq!(sync.verify(), Err(SignatureError::Mismatch));
+    }
+
     #[test]
     fn test_credit_transfer_serialization() {
-        let from = NodeId::from_bytes([1u8; 32]);
+        let key = SigningKey::from_bytes(&[9u8; 32]);
+        let from = crate::core::node_id_for(&key);
         let to = NodeId::from_bytes([2u8; 32]);
 
-        let transfer = CreditTransfer {
+        let mut transfer = CreditTransfer {
             id: TransferId::from_transfer(&from, &to, 100, 12345),
             from,
             to,
@@ -419,6 +530,7 @@ mod tests {
             memo: Some("test transfer".to_string()),
             signature: Signature::empty(),
         };
+        transfer.sign(&key);
 
         let msg = EnrMessage::Credit(CreditMessage::Transfer(transfer.clone()));
         let bytes = msg.to_bytes().unwrap();
@@ -427,6 +539,7 @@ mod tests {
         if let EnrMessage::Credit(CreditMessage::Transfer(t)) = decoded {
             assert_eq!(t.amount, 100);
             assert_eq!(t.memo, Some("test transfer".to_string()));
+            assert_eq!(t.verify(), Ok(()));
         } else {
             panic!("Expected CreditMessage::Transfer");
         }
